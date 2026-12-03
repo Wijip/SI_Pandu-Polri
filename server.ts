@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { Request, Response } from 'express';
 import mysql from 'mysql2/promise';
 import cors from 'cors';
 import path from 'path';
@@ -62,13 +62,48 @@ export const loginAccountLimiter = rateLimit({
 export const mfaVerifyLimiter = rateLimit({
   windowMs: 5 * 60 * 1000, // 5 menit
   max: 5, // Diperketat menjadi maksimal 5 percobaan verifikasi OTP per 5 menit per IP
-  message: {
-    success: false,
-    message: "Terlalu banyak percobaan verifikasi OTP dari IP Anda. Silakan coba lagi setelah 5 menit."
-  },
   standardHeaders: true,
   legacyHeaders: false,
-  skip: (req: any) => process.env.NODE_ENV === 'test',
+  skip: (req: Request) => process.env.NODE_ENV === 'test',
+  handler: (req: Request, res: Response) => {
+    const rateInfo = (req as Request & { rateLimit?: { resetTime?: Date } }).rateLimit;
+    const resetTimeMs = rateInfo?.resetTime ? rateInfo.resetTime.getTime() : Date.now() + 5 * 60 * 1000;
+    const remainingSeconds = Math.max(1, Math.ceil((resetTimeMs - Date.now()) / 1000));
+    const mins = Math.floor(remainingSeconds / 60);
+    const secs = remainingSeconds % 60;
+    const durationText = mins > 0 ? (secs > 0 ? `${mins} menit ${secs} detik` : `${mins} menit`) : `${secs} detik`;
+    res.status(429).json({
+      success: false,
+      code: 'MFA_RATE_LIMITED',
+      locked: true,
+      lockoutRemainingSeconds: remainingSeconds,
+      lockedUntil: resetTimeMs,
+      message: `Terlalu banyak percobaan verifikasi OTP. Akun/IP diblokir sementara, silakan coba lagi dalam ${durationText}.`
+    });
+  },
+});
+
+// Limiter Kirim Ulang OTP (5 permintaan / 15 menit per IP)
+export const mfaResendLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 menit
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req: Request) => process.env.NODE_ENV === 'test',
+  handler: (req: Request, res: Response) => {
+    const rateInfo = (req as Request & { rateLimit?: { resetTime?: Date } }).rateLimit;
+    const resetTimeMs = rateInfo?.resetTime ? rateInfo.resetTime.getTime() : Date.now() + 15 * 60 * 1000;
+    const remainingSeconds = Math.max(1, Math.ceil((resetTimeMs - Date.now()) / 1000));
+    const mins = Math.floor(remainingSeconds / 60);
+    const secs = remainingSeconds % 60;
+    const durationText = mins > 0 ? (secs > 0 ? `${mins} menit ${secs} detik` : `${mins} menit`) : `${secs} detik`;
+    res.status(429).json({
+      success: false,
+      code: 'MFA_RESEND_RATE_LIMITED',
+      lockoutRemainingSeconds: remainingSeconds,
+      message: `Terlalu banyak permintaan kirim ulang OTP. Silakan coba lagi dalam ${durationText}.`
+    });
+  },
 });
 
 // 11.3 Limiter Ubah Password (5 percobaan / 15 menit per user/IP)
@@ -252,16 +287,259 @@ app.get('/api/health', (_req: any, res: any) => {
 // Serve public uploads (e.g. logos)
 app.use('/public_uploads', express.static(path.join(process.cwd(), 'public_uploads')));
 
-// Nodemailer Transporter Configuration
+// Nodemailer Transporter Configuration (SMTP/TLS)
 const transporter = nodemailer.createTransport({
   host: process.env.SMTP_HOST || 'smtp.gmail.com',
   port: parseInt(process.env.SMTP_PORT || '587'),
   secure: process.env.SMTP_SECURE === 'true',
+  tls: {
+    minVersion: 'TLSv1.2',
+  },
   auth: {
     user: process.env.SMTP_USER || 'your-email@polda-jatim.go.id',
     pass: process.env.SMTP_PASS || 'your-app-password',
   },
 });
+
+// --- MFA TYPES, CONSTANTS & HELPERS ---
+const OTP_TTL_MS = 5 * 60 * 1000; // 5 menit
+const PRE_MFA_SESSION_TTL_MS = 15 * 60 * 1000; // 15 menit (mendukung kirim ulang saat OTP 5 menit kedaluwarsa)
+const PRE_MFA_SESSION_JWT_EXPIRY = '15m';
+const MAX_OTP_ATTEMPTS = 5;
+const MFA_LOCKOUT_MS = 5 * 60 * 1000; // 5 menit pemblokiran sementara
+const OTP_CODE_REGEX = /^\d{6}$/;
+
+interface PreMfaTokenPayload {
+  userId: string;
+  nrp: string;
+  stage: 'mfa_pending';
+  jti: string;
+  iat?: number;
+  exp?: number;
+}
+
+interface PersonnelAuthRow {
+  id: string;
+  nama: string;
+  pangkat?: string;
+  nrp: string;
+  jabatan?: string;
+  kesatuan?: string;
+  email: string;
+  role: string;
+  password: string;
+  status?: string;
+  is_deleted?: number;
+  lastLogin?: number;
+  must_change_password?: number;
+}
+
+interface OtpCodeRow {
+  id: number;
+  nrp: string;
+  code_hash: string;
+  code?: string;
+  expiresAt: number;
+  token?: string | null;
+  isUsed: number | boolean;
+  attempts: number;
+}
+
+interface MfaSessionRow {
+  id: string;
+  nrp: string;
+  is_revoked: number | boolean;
+  expires_at: number;
+}
+
+interface MfaLockoutRow {
+  nrp: string;
+  locked_until: number;
+  reason?: string | null;
+}
+
+interface LockoutInfo {
+  lockedUntil: number;
+  remainingSeconds: number;
+  durationLabel: string;
+}
+
+type VerifyPreMfaResult =
+  | { ok: true; nrp: string; sessionId: string }
+  | { ok: false; status: number; code: string; message: string; lockout?: LockoutInfo };
+
+const formatRemainingDuration = (remainingMs: number): string => {
+  const totalSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes > 0 && seconds > 0) {
+    return `${minutes} menit ${seconds} detik`;
+  }
+  if (minutes > 0) {
+    return `${minutes} menit`;
+  }
+  return `${seconds} detik`;
+};
+
+const getActiveMfaLockout = async (nrp: string): Promise<LockoutInfo | null> => {
+  const [lockRows] = (await pool.query(
+    'SELECT nrp, locked_until, reason FROM mfa_lockouts WHERE nrp = ? AND locked_until > ? LIMIT 1',
+    [nrp, Date.now()]
+  )) as [MfaLockoutRow[], unknown];
+
+  if (!lockRows || lockRows.length === 0) {
+    return null;
+  }
+
+  const lockedUntil = Number(lockRows[0].locked_until);
+  const remainingMs = Math.max(1000, lockedUntil - Date.now());
+  return {
+    lockedUntil,
+    remainingSeconds: Math.max(1, Math.ceil(remainingMs / 1000)),
+    durationLabel: formatRemainingDuration(remainingMs),
+  };
+};
+
+const revokePreMfaSessions = async (nrp: string, sessionId?: string): Promise<void> => {
+  if (sessionId) {
+    await pool.query('UPDATE mfa_sessions SET is_revoked = 1 WHERE id = ? AND nrp = ?', [sessionId, nrp]);
+  } else {
+    await pool.query('UPDATE mfa_sessions SET is_revoked = 1 WHERE nrp = ? AND is_revoked = 0', [nrp]);
+  }
+};
+
+const activateMfaLockout = async (nrp: string, reason: string): Promise<LockoutInfo> => {
+  const now = Date.now();
+  const lockedUntil = now + MFA_LOCKOUT_MS;
+
+  await pool.query('UPDATE otp_codes SET isUsed = 1 WHERE nrp = ? AND isUsed = 0', [nrp]);
+  await revokePreMfaSessions(nrp);
+  await pool.query(
+    `INSERT INTO mfa_lockouts (nrp, locked_until, reason, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE locked_until = VALUES(locked_until), reason = VALUES(reason), updated_at = VALUES(updated_at)`,
+    [nrp, lockedUntil, reason, now]
+  );
+
+  return {
+    lockedUntil,
+    remainingSeconds: Math.ceil(MFA_LOCKOUT_MS / 1000),
+    durationLabel: formatRemainingDuration(MFA_LOCKOUT_MS),
+  };
+};
+
+const verifyPreMfaToken = async (tempToken: string): Promise<VerifyPreMfaResult> => {
+  let decoded: PreMfaTokenPayload;
+  try {
+    decoded = jwt.verify(tempToken, JWT_SECRET) as PreMfaTokenPayload;
+  } catch (_err: unknown) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'MFA_SESSION_EXPIRED',
+      message: 'Sesi pra-MFA telah kedaluwarsa atau tidak valid. Silakan login kembali.',
+    };
+  }
+
+  if (!decoded || decoded.stage !== 'mfa_pending' || !decoded.nrp) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'MFA_SESSION_INVALID',
+      message: 'Token sesi pra-MFA tidak valid. Silakan login kembali.',
+    };
+  }
+
+  const activeLockout = await getActiveMfaLockout(decoded.nrp);
+  if (activeLockout) {
+    await revokePreMfaSessions(decoded.nrp);
+    return {
+      ok: false,
+      status: 429,
+      code: 'MFA_LOCKED_OUT',
+      lockout: activeLockout,
+      message: `Batas percobaan verifikasi OTP terlampaui. Akun diblokir sementara selama ${activeLockout.durationLabel}. Silakan coba lagi setelah masa pemblokiran berakhir.`,
+    };
+  }
+
+  if (decoded.jti) {
+    const [sessionRows] = (await pool.query(
+      'SELECT id, nrp, is_revoked, expires_at FROM mfa_sessions WHERE id = ? AND nrp = ? LIMIT 1',
+      [decoded.jti, decoded.nrp]
+    )) as [MfaSessionRow[], unknown];
+
+    if (!sessionRows || sessionRows.length === 0) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'MFA_SESSION_REVOKED',
+        message: 'Sesi pra-MFA tidak ditemukan atau telah dicabut. Silakan login kembali.',
+      };
+    }
+
+    const session = sessionRows[0];
+    if (Boolean(session.is_revoked) || Number(session.expires_at) <= Date.now()) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'MFA_SESSION_REVOKED',
+        message: 'Sesi pra-MFA telah dicabut atau kedaluwarsa. Silakan login kembali.',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    nrp: decoded.nrp,
+    sessionId: decoded.jti || '',
+  };
+};
+
+const issueAndSendOtp = async (
+  user: Pick<PersonnelAuthRow, 'nrp' | 'nama' | 'email'>,
+  sessionId: string,
+  logTag: string
+): Promise<{ expiresAt: number; expiryTimeStr: string }> => {
+  await pool.query('UPDATE otp_codes SET isUsed = 1 WHERE nrp = ? AND isUsed = 0', [user.nrp]);
+
+  // Fase 9.2: Generate Cryptographically Secure 6-digit numeric OTP (100000 - 999999)
+  const otpCode = crypto.randomInt(100000, 1000000).toString();
+  // Fase 9.2: Compute one-way SHA-256 cryptographic digest of the OTP
+  const codeHash = crypto.createHash('sha256').update(otpCode).digest('hex');
+
+  const expiresAt = Date.now() + OTP_TTL_MS;
+  const expiryTimeStr = new Date(expiresAt).toLocaleTimeString('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).replace(/\./g, ':');
+
+  await pool.query(
+    'INSERT INTO otp_codes (nrp, code_hash, expiresAt, token, isUsed, attempts) VALUES (?, ?, ?, ?, 0, 0)',
+    [user.nrp, codeHash, expiresAt, sessionId]
+  );
+
+  try {
+    if (user.email) {
+      const mailOptions = {
+        from: process.env.SMTP_USER || 'your-email@polda-jatim.go.id',
+        to: user.email,
+        subject: 'Kode OTP Login Sistem Reset Password',
+        text: `Halo ${user.nama},\n\nKode OTP Anda untuk login adalah: ${otpCode}\n\nKode ini berlaku selama 5 menit (sampai jam ${expiryTimeStr} WIB).\n\nJika Anda tidak merasa melakukan login, segera hubungi Administrator.`,
+      };
+      await transporter.sendMail(mailOptions);
+      console.log(`[${logTag}] Kode OTP untuk ${user.nrp} berhasil dikirim ke ${user.email} (Kode: ${otpCode}) | Berlaku selama 5 menit (sampai jam ${expiryTimeStr} WIB)`);
+    } else {
+      console.log(`[SIMULASI ${logTag}] Kode OTP untuk ${user.nrp} adalah: ${otpCode} (User tidak memiliki email) | Berlaku selama 5 menit (sampai jam ${expiryTimeStr} WIB)`);
+    }
+  } catch (emailError: unknown) {
+    console.error(`[${logTag}] Failed to send MFA OTP email:`, emailError);
+    console.log(`[SIMULASI ${logTag}] Kode OTP untuk ${user.nrp} adalah: ${otpCode} (Email gagal dikirim) | Berlaku selama 5 menit (sampai jam ${expiryTimeStr} WIB)`);
+  }
+
+  return { expiresAt, expiryTimeStr };
+};
 
 // Middleware to check if user is Admin or Super Admin using JWT
 const isAdmin = (req: any, res: any, next: any) => {
@@ -664,6 +942,28 @@ async function initializeDatabase() {
     await safeAlterQuery("ALTER TABLE otp_codes ADD INDEX idx_otp_lookup (nrp, isUsed, expiresAt)");
     await safeAlterQuery("ALTER TABLE otp_codes ADD INDEX idx_otp_cleanup (expiresAt, isUsed)");
 
+    // Table: Pre-MFA Sessions (untuk pelacakan & pencabutan token sesi sementara pra-MFA)
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS mfa_sessions (
+        id VARCHAR(64) PRIMARY KEY,
+        nrp VARCHAR(100) NOT NULL,
+        is_revoked BOOLEAN DEFAULT 0,
+        expires_at BIGINT NOT NULL,
+        created_at BIGINT NOT NULL,
+        INDEX idx_mfa_session_nrp (nrp, is_revoked, expires_at)
+      )
+    `);
+
+    // Table: MFA Lockouts (pemblokiran sementara akun saat percobaan OTP gagal melampaui batas)
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS mfa_lockouts (
+        nrp VARCHAR(100) PRIMARY KEY,
+        locked_until BIGINT NOT NULL,
+        reason VARCHAR(255),
+        updated_at BIGINT NOT NULL
+      )
+    `);
+
     // Table: Units index
     await safeAlterQuery("ALTER TABLE units ADD INDEX idx_units_induk (induk)");
     await pool.query("UPDATE units SET nama = TRIM(nama) WHERE nama IS NOT NULL AND nama != TRIM(nama)");
@@ -860,6 +1160,8 @@ async function startServer() {
     try {
       // 1. Purge expired OTP records older than 24 hours
       await pool.query('DELETE FROM otp_codes WHERE expiresAt < ?', [Date.now() - (24 * 60 * 60 * 1000)]);
+      await pool.query('DELETE FROM mfa_sessions WHERE expires_at < ?', [Date.now() - (24 * 60 * 60 * 1000)]);
+      await pool.query('DELETE FROM mfa_lockouts WHERE locked_until < ?', [Date.now()]);
       // 2. Prune old audit logs older than 180 days to keep query execution instantaneous
       const sixMonthsAgo = Date.now() - (180 * 24 * 60 * 60 * 1000);
       await pool.query('DELETE FROM logs WHERE waktu < ?', [sixMonthsAgo]);
@@ -1637,8 +1939,11 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  app.post('/api/login', loginIpLimiter, loginAccountLimiter, async (req: any, res: any) => {
-    const { email, password } = req.body;
+  app.post('/api/login', loginIpLimiter, loginAccountLimiter, async (req: Request, res: Response) => {
+    const body = req.body as { email?: unknown; password?: unknown };
+    const email = typeof body?.email === 'string' ? body.email : '';
+    const password = typeof body?.password === 'string' ? body.password : '';
+
     if (!email || !password) {
       return res.status(400).json({ success: false, message: 'Email dan Password wajib diisi' });
     }
@@ -1647,72 +1952,56 @@ async function startServer() {
     const cleanPassword = password.trim();
 
     try {
-      const [rows]: any = await pool.query(
+      const [rows] = (await pool.query(
         'SELECT * FROM personnel WHERE email = ? AND is_deleted = 0',
         [cleanEmail]
-      );
+      )) as [PersonnelAuthRow[], unknown];
 
       if (rows.length > 0) {
         const user = rows[0];
         const isMatch = await bcrypt.compare(cleanPassword, user.password);
 
         if (isMatch) {
-          // Invalidate previous unused OTPs for this user's NRP
-          await pool.query('UPDATE otp_codes SET isUsed = 1 WHERE nrp = ? AND isUsed = 0', [user.nrp]);
-
-          // Fase 9.2: Generate Cryptographically Secure 6-digit numeric OTP (100000 - 999999)
-          const otpCode = crypto.randomInt(100000, 1000000).toString();
-
-          // Fase 9.2: Compute one-way SHA-256 cryptographic digest of the OTP
-          const codeHash = crypto.createHash('sha256').update(otpCode).digest('hex');
-
-          // Fase 9.4: Issue temporary signed JWT (tempToken) for 5 minutes (MFA pending stage)
-          const tempToken = jwt.sign(
-            { userId: user.id, nrp: user.nrp, stage: 'mfa_pending' },
-            JWT_SECRET,
-            { expiresIn: '5m' }
-          );
-
-          const expiresAt = Date.now() + (5 * 60 * 1000); // 5 minutes TTL
-          const expiryTimeStr = new Date(expiresAt).toLocaleTimeString('id-ID', {
-            hour: '2-digit',
-            minute: '2-digit',
-            second: '2-digit',
-            hour12: false
-          }).replace(/\./g, ':');
-
-          // Fase 9.1 & 9.2: Save code_hash and tempToken to database (zero plaintext OTP in MySQL)
-          await pool.query(
-            'INSERT INTO otp_codes (nrp, code_hash, expiresAt, token, isUsed, attempts) VALUES (?, ?, ?, ?, 0, 0)',
-            [user.nrp, codeHash, expiresAt, tempToken]
-          );
-
-          // Attempt to send email
-          try {
-            if (user.email) {
-              const mailOptions = {
-                from: process.env.SMTP_USER || 'your-email@polda-jatim.go.id',
-                to: user.email,
-                subject: 'Kode OTP Login Sistem Reset Password',
-                text: `Halo ${user.nama},\n\nKode OTP Anda untuk login adalah: ${otpCode}\n\nKode ini berlaku selama 5 menit (sampai jam ${expiryTimeStr} WIB).\n\nJika Anda tidak merasa melakukan login, segera hubungi Administrator.`
-              };
-              await transporter.sendMail(mailOptions);
-              console.log(`[MFA LOGIN] Kode OTP untuk ${user.nrp} berhasil dikirim ke ${user.email} (Kode: ${otpCode}) | Berlaku selama 5 menit (sampai jam ${expiryTimeStr} WIB)`);
-            } else {
-              console.log(`[SIMULASI MFA LOGIN] Kode OTP untuk ${user.nrp} adalah: ${otpCode} (User tidak memiliki email) | Berlaku selama 5 menit (sampai jam ${expiryTimeStr} WIB)`);
-            }
-          } catch (emailError) {
-            console.error('Failed to send MFA OTP email:', emailError);
-            console.log(`[SIMULASI MFA LOGIN] Kode OTP untuk ${user.nrp} adalah: ${otpCode} (Email gagal dikirim) | Berlaku selama 5 menit (sampai jam ${expiryTimeStr} WIB)`);
+          const activeLockout = await getActiveMfaLockout(user.nrp);
+          if (activeLockout) {
+            return res.status(429).json({
+              success: false,
+              code: 'MFA_LOCKED_OUT',
+              locked: true,
+              lockoutRemainingSeconds: activeLockout.remainingSeconds,
+              lockedUntil: activeLockout.lockedUntil,
+              message: `Akun Anda sedang diblokir sementara karena terlalu banyak percobaan OTP gagal. Silakan coba lagi dalam ${activeLockout.durationLabel}.`,
+            });
           }
 
-          // Fase 9.4: Return response asking for MFA, including tempToken (Sequence Diagram Fig 3.10)
+          await revokePreMfaSessions(user.nrp);
+          const mfaSessionId = crypto.randomUUID();
+          const now = Date.now();
+          await pool.query(
+            'INSERT INTO mfa_sessions (id, nrp, is_revoked, expires_at, created_at) VALUES (?, ?, 0, ?, ?)',
+            [mfaSessionId, user.nrp, now + PRE_MFA_SESSION_TTL_MS, now]
+          );
+
+          // Fase 9.4: Issue temporary signed JWT (tempToken) for pre-MFA session
+          const tempPayload: PreMfaTokenPayload = {
+            userId: user.id,
+            nrp: user.nrp,
+            stage: 'mfa_pending',
+            jti: mfaSessionId,
+          };
+          const tempToken = jwt.sign(tempPayload, JWT_SECRET, { expiresIn: PRE_MFA_SESSION_JWT_EXPIRY });
+
+          const { expiresAt } = await issueAndSendOtp(user, mfaSessionId, 'MFA LOGIN');
+
+          // Fase 9.4: Return response asking for MFA, including tempToken & expiresAt
           res.json({
             success: true,
             mfa_required: true,
             identifier: user.nrp,
             tempToken,
-            message: 'Kredensial benar. Silakan masukkan kode OTP yang dikirim ke email Anda.'
+            expiresAt,
+            otpTtlSeconds: Math.floor(OTP_TTL_MS / 1000),
+            message: 'Kredensial benar. Silakan masukkan kode OTP yang dikirim ke email Anda.',
           });
         } else {
           res.status(401).json({ success: false, message: 'Email atau Password salah' });
@@ -1720,70 +2009,167 @@ async function startServer() {
       } else {
         res.status(401).json({ success: false, message: 'Email atau Password salah' });
       }
-    } catch (error) {
+    } catch (error: unknown) {
       console.error('[LOGIN] Database error:', error);
       res.status(500).json({ success: false, message: 'Terjadi kesalahan pada server' });
     }
   });
 
-  // --- Verified & Hardened Endpoint: Verify MFA for Login ---
-  app.post('/api/login/verify-mfa', mfaVerifyLimiter, async (req: any, res: any) => {
-    const { identifier, code, tempToken } = req.body;
+  // --- Endpoint Kirim Ulang OTP dengan Validasi Token Sesi Pra-MFA ---
+  app.post('/api/login/resend-otp', mfaResendLimiter, async (req: Request, res: Response) => {
+    const body = req.body as { tempToken?: unknown };
+    const tempToken = typeof body?.tempToken === 'string' ? body.tempToken.trim() : '';
 
-    if (!code) {
-      return res.status(400).json({ success: false, message: 'Kode OTP wajib diisi' });
-    }
-
-    const cleanCode = String(code).trim();
-
-    // Fase 9.4: Validate tempToken if provided (Sequence Diagram Fig 3.10)
-    let verifiedNrp = identifier ? String(identifier).trim() : '';
-    if (tempToken) {
-      try {
-        const decodedTemp: any = jwt.verify(tempToken, JWT_SECRET);
-        if (decodedTemp.stage !== 'mfa_pending') {
-          return res.status(401).json({ success: false, message: 'Token sementara tidak valid untuk verifikasi MFA.' });
-        }
-        verifiedNrp = decodedTemp.nrp;
-      } catch (jwtErr: any) {
-        return res.status(401).json({
-          success: false,
-          message: 'Sesi token sementara telah kedaluwarsa atau tidak valid (5 menit). Silakan login kembali.'
-        });
-      }
-    }
-
-    if (!verifiedNrp) {
-      return res.status(400).json({ success: false, message: 'Identifier atau Token Sementara wajib disertakan.' });
+    if (!tempToken) {
+      return res.status(400).json({
+        success: false,
+        code: 'MFA_SESSION_REQUIRED',
+        message: 'Token sesi pra-MFA wajib disertakan. Silakan login kembali.',
+      });
     }
 
     try {
-      // Check latest active OTP for this identifier
-      const [otpRows]: any = await pool.query(
-        'SELECT * FROM otp_codes WHERE nrp = ? AND isUsed = 0 AND expiresAt > ? ORDER BY id DESC LIMIT 1',
-        [verifiedNrp, Date.now()]
-      );
+      const sessionCheck = await verifyPreMfaToken(tempToken);
+      if (!sessionCheck.ok) {
+        return res.status(sessionCheck.status).json({
+          success: false,
+          code: sessionCheck.code,
+          locked: sessionCheck.code === 'MFA_LOCKED_OUT',
+          lockoutRemainingSeconds: sessionCheck.lockout?.remainingSeconds,
+          lockedUntil: sessionCheck.lockout?.lockedUntil,
+          message: sessionCheck.message,
+        });
+      }
 
-      if (otpRows.length === 0) {
+      const [userRows] = (await pool.query(
+        'SELECT id, nama, nrp, email FROM personnel WHERE nrp = ? AND is_deleted = 0 LIMIT 1',
+        [sessionCheck.nrp]
+      )) as [Pick<PersonnelAuthRow, 'id' | 'nama' | 'nrp' | 'email'>[], unknown];
+
+      if (!userRows || userRows.length === 0) {
+        return res.status(404).json({
+          success: false,
+          code: 'USER_NOT_FOUND',
+          message: 'Data pengguna tidak ditemukan atau akun telah dinonaktifkan.',
+        });
+      }
+
+      const user = userRows[0];
+      const { expiresAt } = await issueAndSendOtp(user, sessionCheck.sessionId, 'MFA RESEND');
+
+      return res.json({
+        success: true,
+        tempToken,
+        expiresAt,
+        otpTtlSeconds: Math.floor(OTP_TTL_MS / 1000),
+        message: 'Kode OTP baru telah dikirim ke email dinas Anda.',
+      });
+    } catch (error: unknown) {
+      console.error('[MFA RESEND] Database error:', error);
+      return res.status(500).json({
+        success: false,
+        message: 'Terjadi kesalahan saat mengirim ulang kode OTP.',
+      });
+    }
+  });
+
+  // --- Verified & Hardened Endpoint: Verify MFA for Login ---
+  app.post('/api/login/verify-mfa', mfaVerifyLimiter, async (req: Request, res: Response) => {
+    const body = req.body as { identifier?: unknown; code?: unknown; tempToken?: unknown };
+    const rawCode = body?.code;
+    const rawIdentifier = typeof body?.identifier === 'string' ? body.identifier.trim() : '';
+    const tempToken = typeof body?.tempToken === 'string' ? body.tempToken.trim() : '';
+
+    // Validasi ketat pola 6 digit angka tanpa penyaringan diam-diam sebelum menyentuh MySQL/SHA-256
+    if (typeof rawCode !== 'string' || !OTP_CODE_REGEX.test(rawCode)) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_OTP_FORMAT',
+        message: 'Input kode tidak valid',
+      });
+    }
+
+    try {
+      // Validasi token sesi sementara pra-MFA (Sequence Diagram Fig 3.10)
+      let verifiedNrp = rawIdentifier;
+      if (tempToken) {
+        const sessionCheck = await verifyPreMfaToken(tempToken);
+        if (!sessionCheck.ok) {
+          return res.status(sessionCheck.status).json({
+            success: false,
+            code: sessionCheck.code,
+            locked: sessionCheck.code === 'MFA_LOCKED_OUT',
+            lockoutRemainingSeconds: sessionCheck.lockout?.remainingSeconds,
+            lockedUntil: sessionCheck.lockout?.lockedUntil,
+            message: sessionCheck.message,
+          });
+        }
+        verifiedNrp = sessionCheck.nrp;
+      }
+
+      if (!verifiedNrp) {
+        return res.status(400).json({
+          success: false,
+          code: 'MFA_SESSION_REQUIRED',
+          message: 'Identifier atau Token Sementara wajib disertakan.',
+        });
+      }
+
+      const activeLockout = await getActiveMfaLockout(verifiedNrp);
+      if (activeLockout) {
+        await revokePreMfaSessions(verifiedNrp);
+        return res.status(429).json({
+          success: false,
+          code: 'MFA_LOCKED_OUT',
+          locked: true,
+          lockoutRemainingSeconds: activeLockout.remainingSeconds,
+          lockedUntil: activeLockout.lockedUntil,
+          message: `Batas percobaan verifikasi OTP terlampaui. Akun diblokir sementara selama ${activeLockout.durationLabel}. Silakan login kembali setelah masa pemblokiran berakhir.`,
+        });
+      }
+
+      // Ambil OTP terbaru yang belum dipakai untuk mendeteksi kedaluwarsa secara akurat
+      const [otpRows] = (await pool.query(
+        'SELECT * FROM otp_codes WHERE nrp = ? AND isUsed = 0 ORDER BY id DESC LIMIT 1',
+        [verifiedNrp]
+      )) as [OtpCodeRow[], unknown];
+
+      if (!otpRows || otpRows.length === 0) {
         return res.status(401).json({
           success: false,
-          message: 'Kode OTP tidak ditemukan atau sudah kedaluwarsa (berlaku 5 menit). Silakan login kembali.'
+          code: 'OTP_NOT_FOUND',
+          message: 'Kode OTP tidak ditemukan atau sudah tidak aktif. Silakan kirim ulang kode OTP atau login kembali.',
         });
       }
 
       const activeOtp = otpRows[0];
 
-      // Anti-Brute-Force: Check attempts count (Max 5 attempts allowed per OTP)
-      if (activeOtp.attempts >= 5) {
-        await pool.query('UPDATE otp_codes SET isUsed = 1 WHERE id = ?', [activeOtp.id]);
+      // Cek apakah OTP sudah melampaui masa berlaku 5 menit
+      if (Number(activeOtp.expiresAt) <= Date.now()) {
         return res.status(401).json({
           success: false,
-          message: 'Batas percobaan salah telah terlampaui (maks 5 kali). Kode OTP ini dibatalkan demi keamanan. Silakan login kembali.'
+          code: 'OTP_EXPIRED',
+          expired: true,
+          message: 'Kode OTP sudah kedaluwarsa (berlaku 5 menit). Silakan klik Kirim Ulang Kode OTP.',
+        });
+      }
+
+      // Anti-Brute-Force: Check attempts count (Max 5 attempts allowed per OTP)
+      if (Number(activeOtp.attempts || 0) >= MAX_OTP_ATTEMPTS) {
+        await pool.query('UPDATE otp_codes SET isUsed = 1 WHERE id = ?', [activeOtp.id]);
+        const lockout = await activateMfaLockout(verifiedNrp, 'Batas maksimum percobaan verifikasi OTP terlampaui');
+        return res.status(429).json({
+          success: false,
+          code: 'MFA_LOCKED_OUT',
+          locked: true,
+          lockoutRemainingSeconds: lockout.remainingSeconds,
+          lockedUntil: lockout.lockedUntil,
+          message: `Batas percobaan verifikasi OTP terlampaui (maks ${MAX_OTP_ATTEMPTS} kali). Akun diblokir sementara selama ${lockout.durationLabel}. Silakan login kembali setelah masa pemblokiran berakhir.`,
         });
       }
 
       // Fase 9.3: Compute SHA-256 hash of the input code
-      const inputHash = crypto.createHash('sha256').update(cleanCode).digest('hex');
+      const inputHash = crypto.createHash('sha256').update(rawCode).digest('hex');
 
       // Fase 9.3: Constant-time comparison between stored code_hash and inputHash
       let isCodeMatch = false;
@@ -1793,44 +2179,56 @@ async function startServer() {
             Buffer.from(activeOtp.code_hash, 'utf8'),
             Buffer.from(inputHash, 'utf8')
           );
-        } catch (cmpErr) {
+        } catch (_cmpErr: unknown) {
           isCodeMatch = false;
         }
       } else if (activeOtp.code) {
         // Fallback for legacy unmigrated plaintext OTPs if any
-        isCodeMatch = activeOtp.code === cleanCode;
+        isCodeMatch = activeOtp.code === rawCode;
       }
 
       if (!isCodeMatch) {
         const newAttempts = Number(activeOtp.attempts || 0) + 1;
-        const remaining = 5 - newAttempts;
+        const remaining = MAX_OTP_ATTEMPTS - newAttempts;
 
         if (remaining <= 0) {
           await pool.query('UPDATE otp_codes SET isUsed = 1, attempts = ? WHERE id = ?', [newAttempts, activeOtp.id]);
-          return res.status(401).json({
+          const lockout = await activateMfaLockout(verifiedNrp, 'Batas maksimum percobaan verifikasi OTP terlampaui');
+          return res.status(429).json({
             success: false,
-            message: 'Kode OTP salah. Batas percobaan habis. Silakan login kembali untuk mendapatkan kode baru.'
-          });
-        } else {
-          await pool.query('UPDATE otp_codes SET attempts = ? WHERE id = ?', [newAttempts, activeOtp.id]);
-          return res.status(401).json({
-            success: false,
-            message: `Kode OTP salah. Sisa kesempatan: ${remaining} kali.`
+            code: 'MFA_LOCKED_OUT',
+            locked: true,
+            lockoutRemainingSeconds: lockout.remainingSeconds,
+            lockedUntil: lockout.lockedUntil,
+            message: `Batas percobaan verifikasi OTP terlampaui (maks ${MAX_OTP_ATTEMPTS} kali). Akun diblokir sementara selama ${lockout.durationLabel}. Silakan login kembali setelah masa pemblokiran berakhir.`,
           });
         }
+
+        await pool.query('UPDATE otp_codes SET attempts = ? WHERE id = ?', [newAttempts, activeOtp.id]);
+        return res.status(401).json({
+          success: false,
+          code: 'OTP_MISMATCH',
+          message: 'Kode OTP tidak sesuai.',
+          remainingAttempts: remaining,
+        });
       }
 
-      // OTP is valid! Mark as used
+      // OTP valid: tandai terpakai, cabut sesi pra-MFA agar tidak dapat dipakai ulang, dan hapus catatan lockout lama
       await pool.query('UPDATE otp_codes SET isUsed = 1 WHERE id = ?', [activeOtp.id]);
+      await revokePreMfaSessions(verifiedNrp);
+      await pool.query('DELETE FROM mfa_lockouts WHERE nrp = ?', [verifiedNrp]);
 
       // Get user data to issue JWT
-      const [userRows]: any = await pool.query('SELECT * FROM personnel WHERE nrp = ? AND is_deleted = 0', [verifiedNrp]);
-      if (userRows.length === 0) {
+      const [userRows] = (await pool.query(
+        'SELECT * FROM personnel WHERE nrp = ? AND is_deleted = 0',
+        [verifiedNrp]
+      )) as [PersonnelAuthRow[], unknown];
+      if (!userRows || userRows.length === 0) {
         return res.status(404).json({ success: false, message: 'Data pengguna tidak ditemukan atau akun telah dinonaktifkan' });
       }
 
       const user = userRows[0];
-      const { password: _, ...userWithoutPassword } = user;
+      const { password: _removedPassword, ...userWithoutPassword } = user;
 
       // Update lastLogin
       await pool.query('UPDATE personnel SET lastLogin = ? WHERE id = ?', [Date.now(), user.id]);
@@ -1862,7 +2260,7 @@ async function startServer() {
           `Pengguna ${user.nama} berhasil masuk ke sistem dengan MFA`,
           clientIp
         ]);
-      } catch (logErr) {
+      } catch (logErr: unknown) {
         console.error('[MFA VERIFY] Failed to record login audit log:', logErr);
       }
 
@@ -1878,7 +2276,7 @@ async function startServer() {
       });
 
       res.json({ success: true, user: userWithoutPassword });
-    } catch (error) {
+    } catch (error: unknown) {
       console.error('[MFA VERIFY] Database error:', error);
       res.status(500).json({ success: false, message: 'Terjadi kesalahan saat verifikasi OTP' });
     }
